@@ -33,7 +33,7 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var moveTargets: [URL] = []
     private var moveListTask: Task<Void, Never>?
     private var settings: SettingsWindow?
-    private var moves: [Move] = []
+    private var moves: [[Move]] = []
     private var excluded: Set<URL> = []
     private var grants: [URL] = []
     private var volumes: Set<String> = []
@@ -46,6 +46,9 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var scanTask: Task<Void, Never>?
     private var libraryTask: Task<Void, Never>?
     private var operationTask: Task<Void, Never>?
+    private var dedupTask: Task<Void, Never>?
+    private var dedupProgress: DeduplicateProgressSheet?
+    private var dedupReview: DeduplicateReviewWindow?
     private var ratingTask: Task<Void, Never>?
     private var statusObservation: NSKeyValueObservation?
     private var durationObservation: NSKeyValueObservation?
@@ -72,7 +75,7 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
     private let moveMenu = NSMenu(title: "Move to")
     private let playlistsMenu = NSMenu(title: "Saved Playlists")
     private let queueMenu = NSMenu(title: "Queue")
-    private var busy: Bool { operationTask != nil }
+    private var busy: Bool { operationTask != nil || dedupTask != nil || dedupReview != nil }
 
     // MARK: - App life cycle
 
@@ -348,6 +351,16 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     private func clearSession() {
         sessionID = UUID()
+        dedupTask?.cancel()
+        dedupTask = nil
+        if let progress = dedupProgress {
+            dedupProgress = nil
+            progress.dismiss(from: view.window)
+        }
+        if let review = dedupReview {
+            dedupReview = nil
+            review.closeWithoutTrashing()
+        }
         libraryTask?.cancel()
         libraryTask = nil
         operationTask?.cancel()
@@ -1033,10 +1046,14 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc private func undoMove() {
-        guard !busy, let move = moves.last else { return }
-        performMove(move.to, undoing: move) {
-            try MediaFiles.rename(move.to, to: move.from)
-            return move.from
+        guard !busy, let batch = moves.last, !batch.isEmpty else { return }
+        if batch.count == 1, let move = batch.first {
+            performMove(move.to, undoing: move) {
+                try MediaFiles.rename(move.to, to: move.from)
+                return move.from
+            }
+        } else {
+            undoBatchMove(batch)
         }
     }
 
@@ -1126,9 +1143,9 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
             let skipped: Set<URL> = [source, target]
             let wasCurrent = current == source
             let successor = wasCurrent ? nextOutside(skipped) : nil
-            moves.append(Move(from: source, to: target, row: queue.index(of: source), queueID: queueID,
-                              destinationWasExcluded: excluded.contains(target), wasCurrent: wasCurrent,
-                              trashed: trashed))
+            moves.append([Move(from: source, to: target, row: queue.index(of: source), queueID: queueID,
+                               destinationWasExcluded: excluded.contains(target), wasCurrent: wasCurrent,
+                               trashed: trashed)])
             excluded.formUnion(skipped)
             view.table.removeRows(at: queue.remove(skipped), withAnimation: .slideUp)
             if wasCurrent {
@@ -1150,6 +1167,318 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
                 message("Moved to \(folder)", symbol: "arrow.forward.folder")
             }
         }
+    }
+
+    // MARK: - Duplicate detection
+
+    @objc private func findDuplicates() {
+        startFindDuplicates(initialFolder: nil)
+    }
+
+    private func startFindDuplicates(initialFolder: URL?) {
+        guard !busy, NSApp.modalWindow == nil else { return }
+        var choices: [DeduplicatePrompt.ScopeChoice] = []
+        if let initialFolder {
+            choices.append(.init(
+                title: "Folder “\(initialFolder.lastPathComponent)”",
+                target: .folder(initialFolder, recursive: Preferences.subfolders)
+            ))
+        } else if let root {
+            if let scope, scope.path != root.path {
+                choices.append(.init(
+                    title: "Current folder “\(scope.lastPathComponent)”",
+                    target: .folder(scope, recursive: Preferences.subfolders)
+                ))
+                choices.append(.init(
+                    title: "Entire library “\(root.lastPathComponent)”",
+                    target: .folder(root, recursive: true)
+                ))
+            } else {
+                choices.append(.init(
+                    title: "Library “\(root.lastPathComponent)”",
+                    target: .folder(root, recursive: Preferences.subfolders)
+                ))
+            }
+        } else if queue.files.count >= 2 {
+            let count = queue.files.count
+            choices.append(.init(
+                title: "Open queue (\(count) videos)",
+                target: .files(queue.files, label: "Open queue")
+            ))
+        }
+        guard !choices.isEmpty else { return }
+
+        let session = sessionID
+        guard let request = DeduplicatePrompt.run(
+            choices: choices,
+            initialRecursive: Preferences.subfolders,
+            initialMode: Preferences.savedDedupMode
+        ), sessionID == session else { return }
+
+        Preferences.savedDedupMode = request.mode
+        let scopeName = request.target.displayName
+        let baseFolder = request.target.baseFolder ?? root
+
+        let sheet = DeduplicateProgressSheet(scopeName: scopeName) { [weak self] in
+            self?.dedupTask?.cancel()
+        }
+        dedupProgress = sheet
+        view.window.beginSheet(sheet.window)
+
+        dedupTask = Task { [weak self, weak sheet] in
+            let reportProgress: @Sendable (DedupProgress) -> Void = { [weak sheet] progress in
+                Task { @MainActor in
+                    sheet?.update(progress)
+                }
+            }
+            let worker = Task.detached(priority: .userInitiated) { () -> Result<DedupReport, Error> in
+                do {
+                    let report: DedupReport
+                    switch request.target {
+                    case .folder(let folder, let recursive):
+                        report = try await VideoDeduplicator.findDuplicates(
+                            in: folder, recursive: recursive, mode: request.mode, onProgress: reportProgress
+                        )
+                    case .files(let files, _):
+                        report = try await VideoDeduplicator.findDuplicates(
+                            files: files, mode: request.mode, onProgress: reportProgress
+                        )
+                    }
+                    return .success(report)
+                } catch {
+                    return .failure(error)
+                }
+            }
+
+            let outcome = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            guard let self, self.sessionID == session else { return }
+            if let progress = self.dedupProgress {
+                self.dedupProgress = nil
+                progress.dismiss(from: self.view.window)
+            }
+            self.dedupTask = nil
+
+            switch outcome {
+            case .failure(is CancellationError):
+                self.refreshControls()
+                self.message("Duplicate scan cancelled")
+            case .failure:
+                self.refreshControls()
+                self.message("Duplicate scan could not be completed.", symbol: Symbol.warning)
+            case .success(let report):
+                if report.groups.isEmpty {
+                    self.refreshControls()
+                    let alert = NSAlert()
+                    alert.messageText = "No Duplicate Videos Found"
+                    var info = "Scanned \(report.scannedFiles) video\(report.scannedFiles == 1 ? "" : "s") in “\(scopeName)”."
+                    if report.unreadableFiles > 0 {
+                        info += " \(report.unreadableFiles) unreadable file\(report.unreadableFiles == 1 ? "" : "s") could not be inspected."
+                    }
+                    alert.informativeText = info
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                } else {
+                    self.player.pause()
+                    let review = DeduplicateReviewWindow(report: report, baseFolder: baseFolder) { [weak self] urls in
+                        guard let self else { return }
+                        self.dedupReview = nil
+                        self.refreshControls()
+                        if !urls.isEmpty {
+                            self.trashDuplicates(urls)
+                        }
+                    }
+                    self.dedupReview = review
+                    self.refreshControls()
+                    review.show()
+                }
+            }
+        }
+        refreshControls()
+    }
+
+    private func trashDuplicates(_ files: [URL]) {
+        guard !busy, !files.isEmpty else { return }
+        let id = sessionID
+        let targetSet = Set(files)
+        let pausing = current.map { targetSet.contains($0) } ?? false
+        let restorePlayback = pausing && player.rate != 0
+        if let preloaded, targetSet.contains(preloaded.url) { clearPreload() }
+        if pausing { player.pause() }
+
+        let snapshotByURL = Dictionary(uniqueKeysWithValues: files.map { url in
+            (url, (row: queue.index(of: url), wasCurrent: url == current))
+        })
+
+        operationTask = Task { [weak self] in
+            let outcome = await Self.diskWork(.userInitiated) { () -> (moved: [(URL, URL)], failed: Int) in
+                var moved: [(URL, URL)] = []
+                var failed = 0
+                for file in files {
+                    if Task.isCancelled { break }
+                    do {
+                        let trashedURL = try MediaFiles.trash(file)
+                        moved.append((file, trashedURL))
+                    } catch {
+                        failed += 1
+                    }
+                }
+                return (moved, failed)
+            }
+
+            guard let self, !Task.isCancelled, self.sessionID == id else { return }
+            self.operationTask = nil
+
+            let result = (try? outcome.get()) ?? (moved: [], failed: files.count)
+            guard !result.moved.isEmpty else {
+                if restorePlayback { self.player.play() }
+                self.message("Could not move the selected duplicates to Trash.", symbol: Symbol.warning)
+                self.handleDeferredEnd()
+                self.refreshControls()
+                return
+            }
+
+            var batch: [Move] = []
+            var removedSet = Set<URL>()
+            var invalidatedFolders = Set<URL>()
+            var currentWasRemoved = false
+
+            for (source, target) in result.moved {
+                if let rating = self.ratings.removeValue(forKey: source) {
+                    self.ratings[target] = rating
+                }
+                let snap = snapshotByURL[source]
+                if snap?.wasCurrent == true { currentWasRemoved = true }
+                batch.append(Move(
+                    from: source,
+                    to: target,
+                    row: snap?.row,
+                    queueID: self.queueID,
+                    destinationWasExcluded: self.excluded.contains(target),
+                    wasCurrent: snap?.wasCurrent ?? false,
+                    trashed: true
+                ))
+                removedSet.insert(source)
+                removedSet.insert(target)
+                invalidatedFolders.insert(source.deletingLastPathComponent())
+            }
+
+            let successor = currentWasRemoved ? self.nextOutside(removedSet) : nil
+            self.moves.append(batch)
+            self.excluded.formUnion(removedSet)
+            self.view.table.removeRows(at: self.queue.remove(removedSet), withAnimation: .slideUp)
+            self.view.browser.invalidate(Array(invalidatedFolders))
+
+            if currentWasRemoved {
+                self.playbackStarted = false
+                self.show(successor)
+                if successor == nil, self.scanTask != nil {
+                    self.waitingForScan = true
+                }
+            } else {
+                self.selectCurrent()
+                self.refreshCount()
+                self.preloadNext()
+            }
+
+            let count = result.moved.count
+            if result.failed > 0 {
+                self.message(
+                    "Moved \(count) duplicate\(count == 1 ? "" : "s") to Trash (\(result.failed) failed).",
+                    symbol: Symbol.warning
+                )
+            } else {
+                self.message("Moved \(count) duplicate\(count == 1 ? "" : "s") to Trash", symbol: "trash")
+            }
+            self.handleDeferredEnd()
+            self.refreshControls()
+        }
+        refreshControls()
+    }
+
+    private func undoBatchMove(_ batch: [Move]) {
+        let id = sessionID
+        operationTask = Task { [weak self] in
+            let outcome = await Self.diskWork(.userInitiated) { () -> (restored: [Move], failed: Int, hitEEXIST: Bool) in
+                var restored: [Move] = []
+                var failed = 0
+                var hitEEXIST = false
+                for move in batch.reversed() {
+                    if Task.isCancelled { break }
+                    do {
+                        try MediaFiles.rename(move.to, to: move.from)
+                        restored.append(move)
+                    } catch {
+                        failed += 1
+                        if (error as? POSIXError)?.code == .EEXIST { hitEEXIST = true }
+                    }
+                }
+                return (restored, failed, hitEEXIST)
+            }
+
+            guard let self, !Task.isCancelled, self.sessionID == id else { return }
+            self.operationTask = nil
+            let result = (try? outcome.get()) ?? (restored: [], failed: batch.count, hitEEXIST: false)
+
+            if result.restored.isEmpty {
+                if batch.allSatisfy(\.trashed), !result.hitEEXIST {
+                    self.moves.removeLast()
+                    self.message("Use Put Back in the Finder Trash to restore the videos.", symbol: Symbol.warning)
+                } else {
+                    self.message("Undo could not be completed.", symbol: Symbol.warning)
+                }
+                self.handleDeferredEnd()
+                self.refreshControls()
+                return
+            }
+
+            self.moves.removeLast()
+            var invalidatedFolders = Set<URL>()
+            var restoredCurrent: URL?
+            for move in result.restored.sorted(by: { ($0.row ?? Int.max) < ($1.row ?? Int.max) }) {
+                if let rating = self.ratings.removeValue(forKey: move.to) {
+                    self.ratings[move.from] = rating
+                }
+                self.excluded.remove(move.from)
+                if !move.destinationWasExcluded { self.excluded.remove(move.to) }
+                invalidatedFolders.insert(move.from.deletingLastPathComponent())
+
+                let belongs = self.scope.map { folder in
+                    self.scannedSubfolders ? MediaFiles.relativePath(move.from, inside: folder) != nil
+                        : move.from.deletingLastPathComponent().path == folder.path
+                } ?? false
+                if let row = move.row, belongs || self.queueID == move.queueID {
+                    self.queue.restore(move.from, at: row, before: move.wasCurrent ? self.current : nil)
+                }
+                if move.wasCurrent { restoredCurrent = move.from }
+            }
+
+            self.view.browser.invalidate(Array(invalidatedFolders))
+            self.view.table.reloadData()
+            if let restoredCurrent, self.queue.contains(restoredCurrent) {
+                self.show(restoredCurrent)
+            } else {
+                self.selectCurrent()
+                self.preloadNext()
+            }
+
+            let count = result.restored.count
+            if result.failed > 0 {
+                self.message(
+                    "Restored \(count) video\(count == 1 ? "" : "s") (\(result.failed) could not be restored).",
+                    symbol: Symbol.warning
+                )
+            } else {
+                self.message("Restored \(count) video\(count == 1 ? "" : "s")", symbol: "arrow.uturn.backward")
+            }
+            self.handleDeferredEnd()
+            self.refreshControls()
+        }
+        refreshControls()
     }
 
     // MARK: - Library file and playlists
@@ -1444,6 +1773,8 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
         file.addItem(menuItem("Open Folder…", #selector(openFolder), shortcut: .openFolder))
         file.addItem(menuItem("Queue Folder…", #selector(queueFolder), shortcut: .queueFolder))
         file.addItem(.separator())
+        file.addItem(menuItem("Find Duplicates…", #selector(findDuplicates), shortcut: .findDuplicates))
+        file.addItem(.separator())
         file.addItem(menuItem("Show in Finder", #selector(revealInFinder), shortcut: .revealInFinder))
         file.addItem(menuItem("Move to Trash", #selector(moveCurrentToTrash), shortcut: .moveToTrash))
         file.addItem(.separator())
@@ -1626,6 +1957,8 @@ final class FlickliController: NSObject, NSApplicationDelegate, NSTableViewDataS
             return canGoNext
         case #selector(queueFolder):
             return root != nil && !busy
+        case #selector(findDuplicates):
+            return !busy && (root != nil || queue.files.count >= 2)
         case #selector(chooseMoveFolder):
             return root != nil && libraryTask == nil && !busy
         case #selector(savePlaylist):
@@ -1817,5 +2150,6 @@ extension FlickliController: LibraryBrowserDelegate {
     }
 
     func browserUseAsMoveFolder(_ folder: URL) { useMoveFolder(folder) }
+    func browserFindDuplicates(_ folder: URL) { startFindDuplicates(initialFolder: folder) }
     func browserTrash(_ file: URL) { trash(file) }
 }

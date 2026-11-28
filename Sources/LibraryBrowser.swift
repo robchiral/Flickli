@@ -8,6 +8,7 @@ protocol LibraryBrowserDelegate: AnyObject {
     func browserPlayFolder(_ folder: URL)
     func browserAddToQueue(_ file: URL)
     func browserUseAsMoveFolder(_ folder: URL)
+    func browserFindDuplicates(_ folder: URL)
     func browserTrash(_ file: URL)
 }
 
@@ -265,6 +266,7 @@ final class LibraryBrowser: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         if node.isFolder {
             add("Play Folder", #selector(playFolder(_:)))
             add("Use as Move Folder", #selector(useAsMoveFolder(_:)))
+            add("Find Duplicates…", #selector(findDuplicates(_:)))
         } else {
             add("Play", #selector(play(_:)))
             add("Add to Queue", #selector(addToQueue(_:)))
@@ -285,6 +287,9 @@ final class LibraryBrowser: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
     @objc private func trash(_ sender: NSMenuItem) { node(sender).map { delegate?.browserTrash($0.url) } }
     @objc private func useAsMoveFolder(_ sender: NSMenuItem) {
         node(sender).map { delegate?.browserUseAsMoveFolder($0.url) }
+    }
+    @objc private func findDuplicates(_ sender: NSMenuItem) {
+        node(sender).map { delegate?.browserFindDuplicates($0.url) }
     }
     @objc private func reveal(_ sender: NSMenuItem) {
         node(sender).map { NSWorkspace.shared.activateFileViewerSelecting([$0.url]) }

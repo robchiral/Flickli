@@ -57,7 +57,7 @@ enum ShortcutAction: String, CaseIterable {
     case rate0, rate1, rate2, rate3, rate4, rate5
     case move1, move2, move3, move4, move5, move6, move7, move8, move9, undoMove, moveToTrash
     case showQueue, showLibrary, toggleSidebar, removeFromQueue
-    case openFolder, openVideos, queueFolder, revealInFinder, savePlaylist
+    case openFolder, openVideos, queueFolder, findDuplicates, revealInFinder, savePlaylist
 
     static let sections: [(String, [ShortcutAction])] = [
         ("Playback", [
@@ -67,7 +67,7 @@ enum ShortcutAction: String, CaseIterable {
         ("Rating", [.rate0, .rate1, .rate2, .rate3, .rate4, .rate5]),
         ("Sorting", [.move1, .move2, .move3, .move4, .move5, .move6, .move7, .move8, .move9, .undoMove, .moveToTrash]),
         ("Sidebar", [.showQueue, .showLibrary, .toggleSidebar, .removeFromQueue]),
-        ("File", [.openFolder, .openVideos, .queueFolder, .revealInFinder, .savePlaylist]),
+        ("File", [.openFolder, .openVideos, .queueFolder, .findDuplicates, .revealInFinder, .savePlaylist]),
     ]
 
     static func move(_ index: Int) -> ShortcutAction? {
@@ -107,6 +107,7 @@ enum ShortcutAction: String, CaseIterable {
         case .openFolder: "Open Folder"
         case .openVideos: "Open Videos"
         case .queueFolder: "Queue Folder"
+        case .findDuplicates: "Find Duplicates"
         case .revealInFinder: "Show in Finder"
         case .savePlaylist: "Save Playlist"
         }
@@ -137,6 +138,7 @@ enum ShortcutAction: String, CaseIterable {
         case .openFolder: Shortcut(key: "o", modifiers: [.command, .shift])
         case .openVideos: Shortcut(key: "o", modifiers: .command)
         case .queueFolder: .none
+        case .findDuplicates: Shortcut(key: "d", modifiers: [.command, .shift])
         case .revealInFinder: Shortcut(key: "r", modifiers: [.command, .shift])
         case .savePlaylist: Shortcut(key: "s", modifiers: .command)
         }

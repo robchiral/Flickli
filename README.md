@@ -30,6 +30,10 @@ image browser and slideshow viewer.
   with the file when you move it.
 - **Playlists.** Save a queue to reopen later. Flickli stores playlists and the
   selected move folder in a hidden `.flickli.json` file in the library.
+- **Duplicate detection.** Find identical and near-identical videos (such as
+  re-encodes, different containers or codecs, and downscaled copies) using
+  multi-frame visual and audio verification. Review matches side-by-side or with
+  an amplified diff view before moving lower-quality copies to the Trash.
 - **Local files.** Flickli runs in the macOS App Sandbox and has no network
   access. The queue, playback position, and undo history clear when you quit.
 
@@ -78,11 +82,12 @@ Change these defaults in **Settings › Shortcuts**.
 | Rate one to five stars / clear the rating | `1` to `5` / `0` |
 | Move to one of the first nine folders in the Move to menu | `⌥1` to `⌥9` |
 | Move to Trash / undo | `⌘⌫` / `⌘Z` |
+| Find duplicate videos | `⇧⌘D` |
 | Show the queue / library | `⌘1` / `⌘2` |
 
 ## Development
 
 ```sh
-./scripts/test.sh      # queue tests
+./scripts/test.sh      # queue and deduplication tests
 ./scripts/snapshot.sh  # opens the app and saves PNGs to .build/snapshots
 ```
